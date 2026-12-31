@@ -73,6 +73,8 @@ fn map_key(key: KeyEvent) -> Option<Action> {
         KeyCode::Down | KeyCode::Char('j') => Action::Down,
         KeyCode::Left | KeyCode::Char('h') => Action::Left,
         KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter => Action::Right,
+        KeyCode::Char('+') => Action::Expand,
+        KeyCode::Char('-') => Action::Collapse,
         KeyCode::Tab => Action::SwitchFocus,
         KeyCode::Char('t') | KeyCode::Char(' ') => Action::ToggleTag,
         KeyCode::Char('*') => Action::ToggleAll,

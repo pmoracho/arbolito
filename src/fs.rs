@@ -1,10 +1,12 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    os::unix::fs::MetadataExt,
     time::SystemTime,
 };
 
 use chrono::{DateTime, Local};
+use uzers::{Groups, Users, UsersCache};
 
 /// Fecha de modificación en formato YYYY-MM-DD HH:MM.
 pub fn format_time(t: Option<SystemTime>) -> String {
@@ -40,6 +42,10 @@ pub struct FileEntry {
     pub name: String,
     pub size: u64,
     pub modified: Option<SystemTime>,
+    /// Bits de permisos (`st_mode`).
+    pub mode: u32,
+    /// `usuario:grupo`.
+    pub owner: String,
 }
 
 /// Icono según la extensión del archivo.
@@ -92,6 +98,7 @@ pub fn subdirs(path: &Path) -> Vec<TreeEntry> {
 
 /// Archivos (no directorios) del directorio, ordenados por nombre.
 pub fn list_files(path: &Path) -> Vec<FileEntry> {
+    let users = UsersCache::new();
     let mut files: Vec<FileEntry> = match fs::read_dir(path) {
         Ok(rd) => rd
             .filter_map(Result::ok)
@@ -105,6 +112,18 @@ pub fn list_files(path: &Path) -> Vec<FileEntry> {
                     path: e.path(),
                     size: md.len(),
                     modified: md.modified().ok(),
+                    mode: md.mode(),
+                    owner: format!(
+                        "{}:{}",
+                        users
+                            .get_user_by_uid(md.uid())
+                            .map(|u| u.name().to_string_lossy().into_owned())
+                            .unwrap_or_else(|| md.uid().to_string()),
+                        users
+                            .get_group_by_gid(md.gid())
+                            .map(|g| g.name().to_string_lossy().into_owned())
+                            .unwrap_or_else(|| md.gid().to_string()),
+                    ),
                 })
             })
             .collect(),
@@ -112,6 +131,30 @@ pub fn list_files(path: &Path) -> Vec<FileEntry> {
     };
     files.sort_by_key(|f| f.name.to_lowercase());
     files
+}
+
+/// Permisos estilo `ls -l`: `rwxr-xr-x` (con s/S/t/T para setuid, setgid y sticky).
+pub fn mode_string(mode: u32) -> String {
+    let bit = |mask: u32, c: char| if mode & mask != 0 { c } else { '-' };
+    let special = |exec: u32, flag: u32, on: char, off: char| match (mode & exec != 0, mode & flag != 0) {
+        (true, true) => on,
+        (false, true) => off,
+        (true, false) => 'x',
+        (false, false) => '-',
+    };
+    [
+        bit(0o400, 'r'),
+        bit(0o200, 'w'),
+        special(0o100, 0o4000, 's', 'S'),
+        bit(0o040, 'r'),
+        bit(0o020, 'w'),
+        special(0o010, 0o2000, 's', 'S'),
+        bit(0o004, 'r'),
+        bit(0o002, 'w'),
+        special(0o001, 0o1000, 't', 'T'),
+    ]
+    .iter()
+    .collect()
 }
 
 pub fn human_size(bytes: u64) -> String {

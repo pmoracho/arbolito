@@ -25,6 +25,10 @@ pub enum Action {
     Down,
     Left,
     Right,
+    /// `+`: expande la rama actual.
+    Expand,
+    /// `-`: colapsa la rama actual.
+    Collapse,
     SwitchFocus,
     ToggleTag,
     /// Etiqueta todos los archivos visibles; si ya lo están todos, los desetiqueta.
@@ -108,6 +112,10 @@ impl App {
                     self.reload_files();
                 }
             }
+            Action::Expand => self.expand(),
+            Action::Collapse => {
+                self.collapse();
+            }
             Action::ToggleTag => self.toggle_tag(),
             Action::ToggleAll => self.toggle_all(),
             Action::UntagAll => self.tagged.clear(),
@@ -147,18 +155,30 @@ impl App {
         self.tree.splice(idx + 1..idx + 1, children);
     }
 
+    /// Colapsa la rama seleccionada. Devuelve false si ya estaba colapsada.
+    fn collapse(&mut self) -> bool {
+        let idx = self.tree_sel;
+        if !self.tree[idx].expanded {
+            return false;
+        }
+        let depth = self.tree[idx].depth;
+        let end = self.tree[idx + 1..]
+            .iter()
+            .position(|e| e.depth <= depth)
+            .map_or(self.tree.len(), |p| idx + 1 + p);
+        self.tree.drain(idx + 1..end);
+        self.tree[idx].expanded = false;
+        true
+    }
+
     /// Si está expandido lo colapsa; si no, salta al directorio padre.
     fn collapse_or_parent(&mut self) {
+        if self.collapse() {
+            return;
+        }
         let idx = self.tree_sel;
         let depth = self.tree[idx].depth;
-        if self.tree[idx].expanded {
-            let end = self.tree[idx + 1..]
-                .iter()
-                .position(|e| e.depth <= depth)
-                .map_or(self.tree.len(), |p| idx + 1 + p);
-            self.tree.drain(idx + 1..end);
-            self.tree[idx].expanded = false;
-        } else if depth > 0
+        if depth > 0
             && let Some(parent) = self.tree[..idx].iter().rposition(|e| e.depth < depth)
         {
             self.tree_sel = parent;
