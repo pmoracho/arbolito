@@ -1,20 +1,37 @@
 mod app;
 mod fs;
 mod ui;
+mod viewer;
 
 use std::{env, path::PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use app::{Action, App, Mode};
 
+/// Carpeta inicial: el primer argumento, o la carpeta actual si no se pasa ninguno.
+fn start_dir() -> Result<PathBuf> {
+    let arg = env::args().nth(1);
+    if matches!(arg.as_deref(), Some("-h" | "--help")) {
+        println!("arbolito - explorador de archivos en terminal\n");
+        println!("Uso: arbolito [CARPETA]\n");
+        println!("  CARPETA   carpeta desde la que arrancar (por defecto, la actual)");
+        std::process::exit(0);
+    }
+    let path = match arg {
+        Some(p) => PathBuf::from(p),
+        None => env::current_dir()?,
+    };
+    let root = path
+        .canonicalize()
+        .with_context(|| format!("No se puede abrir '{}'", path.display()))?;
+    anyhow::ensure!(root.is_dir(), "'{}' no es una carpeta", root.display());
+    Ok(root)
+}
+
 fn main() -> Result<()> {
-    let root = env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or(env::current_dir()?);
-    let mut app = App::new(root.canonicalize()?);
+    let mut app = App::new(start_dir()?);
 
     let mut terminal = ratatui::init();
     let result = run(&mut terminal, &mut app);
@@ -36,6 +53,14 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
 }
 
 fn handle_key(app: &mut App, key: KeyEvent) {
+    // Con el visor abierto, las teclas son del visor.
+    if app.viewer.is_some() {
+        if let Some(action) = map_viewer_key(key) {
+            app.apply(action);
+        }
+        return;
+    }
+
     // Modo de entrada de filespec: las teclas editan el buffer.
     if let Mode::Filter(buf) = &mut app.mode {
         match key.code {
@@ -81,6 +106,32 @@ fn map_key(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('u') => Action::UntagAll,
         KeyCode::Char('f') => Action::StartFilter,
         KeyCode::Char('F') => Action::ClearFilter,
+        KeyCode::Char('v') | KeyCode::Char('V') => Action::OpenViewer,
+        KeyCode::Char('.') => Action::ToggleHidden,
+        KeyCode::Char('?') => Action::ShowHelp,
+        KeyCode::Char('i') => Action::ShowSummary,
+        _ => return None,
+    })
+}
+
+/// Teclas del visor de archivos.
+fn map_viewer_key(key: KeyEvent) -> Option<Action> {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        return Some(Action::Quit);
+    }
+    Some(match key.code {
+        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('v') | KeyCode::Char('V') => {
+            Action::CloseViewer
+        }
+        KeyCode::Up | KeyCode::Char('k') => Action::ViewerUp,
+        KeyCode::Down | KeyCode::Char('j') => Action::ViewerDown,
+        KeyCode::PageUp | KeyCode::Char('b') => Action::ViewerPageUp,
+        KeyCode::PageDown | KeyCode::Char(' ') | KeyCode::Char('f') => Action::ViewerPageDown,
+        KeyCode::Home | KeyCode::Char('g') => Action::ViewerTop,
+        KeyCode::End | KeyCode::Char('G') => Action::ViewerBottom,
+        KeyCode::Left | KeyCode::Char('h') => Action::ViewerLeft,
+        KeyCode::Right | KeyCode::Char('l') => Action::ViewerRight,
+        KeyCode::Tab | KeyCode::Char('x') => Action::ViewerToggle,
         _ => return None,
     })
 }

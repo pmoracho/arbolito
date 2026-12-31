@@ -25,12 +25,52 @@ pub struct TreeEntry {
     pub has_children: bool,
 }
 
-/// Devuelve true si el directorio contiene al menos un subdirectorio.
-pub fn has_subdirs(path: &Path) -> bool {
-    fs::read_dir(path)
+/// Resumen de la carpeta en foco (sin recursión), calculado sobre todos sus archivos.
+#[derive(Clone, Debug, Default)]
+pub struct DirStats {
+    pub files: usize,
+    pub dirs: usize,
+    pub bytes: u64,
+    pub largest: Option<(String, u64)>,
+    pub newest: Option<(String, SystemTime)>,
+}
+
+pub fn dir_stats(path: &Path, files: &[FileEntry], show_hidden: bool) -> DirStats {
+    let dirs = fs::read_dir(path)
         .map(|rd| {
             rd.filter_map(Result::ok)
-                .any(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                .filter(|e| is_visible(e, show_hidden))
+                .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                .count()
+        })
+        .unwrap_or(0);
+    DirStats {
+        files: files.len(),
+        dirs,
+        bytes: files.iter().map(|f| f.size).sum(),
+        largest: files
+            .iter()
+            .max_by_key(|f| f.size)
+            .map(|f| (f.name.clone(), f.size)),
+        newest: files
+            .iter()
+            .filter_map(|f| f.modified.map(|m| (f.name.clone(), m)))
+            .max_by_key(|(_, m)| *m),
+    }
+}
+
+/// Devuelve true si el directorio contiene al menos un subdirectorio.
+/// Los ocultos son los que empiezan con `.`; se muestran solo si `show_hidden`.
+fn is_visible(e: &fs::DirEntry, show_hidden: bool) -> bool {
+    show_hidden || !e.file_name().to_string_lossy().starts_with('.')
+}
+
+pub fn has_subdirs(path: &Path, show_hidden: bool) -> bool {
+    fs::read_dir(path)
+        .map(|rd| {
+            rd.filter_map(Result::ok).any(|e| {
+                is_visible(&e, show_hidden) && e.file_type().map(|t| t.is_dir()).unwrap_or(false)
+            })
         })
         .unwrap_or(false)
 }
@@ -75,10 +115,11 @@ fn file_name(path: &Path) -> String {
 }
 
 /// Subdirectorios inmediatos, ordenados por nombre. Los errores de permisos se ignoran.
-pub fn subdirs(path: &Path) -> Vec<TreeEntry> {
+pub fn subdirs(path: &Path, show_hidden: bool) -> Vec<TreeEntry> {
     let mut dirs: Vec<PathBuf> = match fs::read_dir(path) {
         Ok(rd) => rd
             .filter_map(Result::ok)
+            .filter(|e| is_visible(e, show_hidden))
             .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
             .map(|e| e.path())
             .collect(),
@@ -88,7 +129,7 @@ pub fn subdirs(path: &Path) -> Vec<TreeEntry> {
     dirs.into_iter()
         .map(|p| TreeEntry {
             name: file_name(&p),
-            has_children: has_subdirs(&p),
+            has_children: has_subdirs(&p, show_hidden),
             path: p,
             depth: 0,
             expanded: false,
@@ -97,12 +138,15 @@ pub fn subdirs(path: &Path) -> Vec<TreeEntry> {
 }
 
 /// Archivos (no directorios) del directorio, ordenados por nombre.
-pub fn list_files(path: &Path) -> Vec<FileEntry> {
+pub fn list_files(path: &Path, show_hidden: bool) -> Vec<FileEntry> {
     let users = UsersCache::new();
     let mut files: Vec<FileEntry> = match fs::read_dir(path) {
         Ok(rd) => rd
             .filter_map(Result::ok)
             .filter_map(|e| {
+                if !is_visible(&e, show_hidden) {
+                    return None;
+                }
                 let md = e.metadata().ok()?;
                 if md.is_dir() {
                     return None;
@@ -169,5 +213,35 @@ pub fn human_size(bytes: u64) -> String {
         format!("{bytes} B")
     } else {
         format!("{size:.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_entries_are_filtered() {
+        let dir = std::env::temp_dir().join(format!("arbolito-hidden-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".hd")).unwrap();
+        fs::create_dir_all(dir.join("vd")).unwrap();
+        fs::write(dir.join(".h"), b"x").unwrap();
+        fs::write(dir.join("v"), b"x").unwrap();
+
+        let names = |v: Vec<FileEntry>| v.into_iter().map(|f| f.name).collect::<Vec<_>>();
+        assert_eq!(names(list_files(&dir, false)), vec!["v"]);
+        assert_eq!(names(list_files(&dir, true)), vec![".h", "v"]);
+
+        let dirs = |h| subdirs(&dir, h).into_iter().map(|d| d.name).collect::<Vec<_>>();
+        assert_eq!(dirs(false), vec!["vd"]);
+        assert_eq!(dirs(true), vec![".hd", "vd"]);
+
+        // Una carpeta con solo subcarpetas ocultas no ofrece `[+]` si se ocultan.
+        fs::create_dir_all(dir.join("vd/.only-hidden")).unwrap();
+        assert!(!has_subdirs(&dir.join("vd"), false));
+        assert!(has_subdirs(&dir.join("vd"), true));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

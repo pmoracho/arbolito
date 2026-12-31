@@ -1,8 +1,14 @@
-use std::{collections::HashSet, path::PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 
-use crate::fs::{self, FileEntry, TreeEntry};
+use crate::{
+    fs::{self, DirStats, FileEntry, TreeEntry},
+    viewer::Viewer,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
@@ -15,6 +21,15 @@ pub enum Mode {
     Normal,
     /// Escribiendo un filespec (ej. `*.rs`).
     Filter(String),
+}
+
+/// Qué muestra el panel inferior.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BottomPanel {
+    /// Estado + atajos de teclado.
+    Help,
+    /// Estadísticas de la carpeta en foco.
+    Summary,
 }
 
 /// Todo lo que el usuario puede hacer. Los atajos de teclado se traducen a esto.
@@ -36,6 +51,23 @@ pub enum Action {
     UntagAll,
     StartFilter,
     ClearFilter,
+    ShowHelp,
+    ShowSummary,
+    /// `.`: muestra u oculta archivos y carpetas ocultos.
+    ToggleHidden,
+    /// `V`: abre el visor sobre el archivo seleccionado.
+    OpenViewer,
+    CloseViewer,
+    /// Alterna entre vista de texto y hexadecimal.
+    ViewerToggle,
+    ViewerUp,
+    ViewerDown,
+    ViewerPageUp,
+    ViewerPageDown,
+    ViewerTop,
+    ViewerBottom,
+    ViewerLeft,
+    ViewerRight,
 }
 
 pub struct App {
@@ -47,6 +79,11 @@ pub struct App {
     pub focus: Focus,
     pub mode: Mode,
     pub filter_text: String,
+    pub bottom: BottomPanel,
+    pub stats: DirStats,
+    pub viewer: Option<Viewer>,
+    /// Mostrar archivos y carpetas que empiezan con `.` (por defecto no).
+    pub show_hidden: bool,
     filter: Option<GlobSet>,
     pub should_quit: bool,
 }
@@ -56,7 +93,7 @@ impl App {
         let mut app = App {
             tree: vec![TreeEntry {
                 name: root.to_string_lossy().into_owned(),
-                has_children: fs::has_subdirs(&root),
+                has_children: fs::has_subdirs(&root, false),
                 path: root,
                 depth: 0,
                 expanded: false,
@@ -68,6 +105,10 @@ impl App {
             focus: Focus::Tree,
             mode: Mode::Normal,
             filter_text: String::new(),
+            bottom: BottomPanel::Help,
+            stats: DirStats::default(),
+            viewer: None,
+            show_hidden: false,
             filter: None,
             should_quit: false,
         };
@@ -81,7 +122,10 @@ impl App {
     }
 
     pub fn reload_files(&mut self) {
-        let mut files = fs::list_files(self.current_dir());
+        let dir = self.current_dir().clone();
+        let mut files = fs::list_files(&dir, self.show_hidden);
+        // El resumen cuenta todos los archivos, aunque haya un filespec activo.
+        self.stats = fs::dir_stats(&dir, &files, self.show_hidden);
         if let Some(set) = &self.filter {
             files.retain(|f| set.is_match(&f.name));
         }
@@ -121,6 +165,62 @@ impl App {
             Action::UntagAll => self.tagged.clear(),
             Action::StartFilter => self.mode = Mode::Filter(self.filter_text.clone()),
             Action::ClearFilter => self.set_filter(""),
+            Action::ToggleHidden => self.toggle_hidden(),
+            Action::ShowHelp => self.bottom = BottomPanel::Help,
+            Action::ShowSummary => self.bottom = BottomPanel::Summary,
+            Action::OpenViewer => {
+                if self.focus == Focus::Files
+                    && let Some(f) = self.files.get(self.file_sel)
+                {
+                    self.viewer = Some(Viewer::open_entry(f));
+                }
+            }
+            Action::CloseViewer => self.viewer = None,
+            Action::ViewerToggle => self.with_viewer(Viewer::toggle),
+            Action::ViewerUp => self.with_viewer(|v| v.scroll_by(-1)),
+            Action::ViewerDown => self.with_viewer(|v| v.scroll_by(1)),
+            Action::ViewerPageUp => self.with_viewer(|v| v.page(-1)),
+            Action::ViewerPageDown => self.with_viewer(|v| v.page(1)),
+            Action::ViewerTop => self.with_viewer(Viewer::top),
+            Action::ViewerBottom => self.with_viewer(Viewer::bottom),
+            Action::ViewerLeft => self.with_viewer(|v| v.hscroll_by(-8)),
+            Action::ViewerRight => self.with_viewer(|v| v.hscroll_by(8)),
+        }
+    }
+
+    /// Alterna los ocultos y reconstruye el árbol conservando ramas abiertas y selección.
+    fn toggle_hidden(&mut self) {
+        self.show_hidden = !self.show_hidden;
+
+        let expanded: HashSet<PathBuf> = self
+            .tree
+            .iter()
+            .filter(|e| e.expanded)
+            .map(|e| e.path.clone())
+            .collect();
+        let selected = self.current_dir().clone();
+
+        let mut root = self.tree[0].clone();
+        root.has_children = fs::has_subdirs(&root.path, self.show_hidden);
+        root.expanded = expanded.contains(&root.path);
+        let mut tree = vec![root];
+        if tree[0].expanded {
+            let root_path = tree[0].path.clone();
+            fill_tree(&mut tree, &root_path, 1, &expanded, self.show_hidden);
+        }
+        self.tree = tree;
+
+        // Si la carpeta seleccionada quedó oculta, se sube a su ancestro visible más cercano.
+        self.tree_sel = selected
+            .ancestors()
+            .find_map(|a| self.tree.iter().position(|e| e.path == a))
+            .unwrap_or(0);
+        self.reload_files();
+    }
+
+    fn with_viewer(&mut self, f: impl FnOnce(&mut Viewer)) {
+        if let Some(v) = self.viewer.as_mut() {
+            f(v);
         }
     }
 
@@ -144,7 +244,7 @@ impl App {
             return;
         }
         let depth = self.tree[idx].depth + 1;
-        let children: Vec<TreeEntry> = fs::subdirs(&self.tree[idx].path)
+        let children: Vec<TreeEntry> = fs::subdirs(&self.tree[idx].path, self.show_hidden)
             .into_iter()
             .map(|mut c| {
                 c.depth = depth;
@@ -235,9 +335,68 @@ impl App {
     }
 }
 
+/// Agrega los hijos de `path` (y, recursivamente, los de las ramas que estaban abiertas).
+fn fill_tree(
+    out: &mut Vec<TreeEntry>,
+    path: &Path,
+    depth: usize,
+    expanded: &HashSet<PathBuf>,
+    show_hidden: bool,
+) {
+    for mut c in fs::subdirs(path, show_hidden) {
+        c.depth = depth;
+        c.expanded = expanded.contains(&c.path);
+        let (child, open) = (c.path.clone(), c.expanded);
+        out.push(c);
+        if open {
+            fill_tree(out, &child, depth + 1, expanded, show_hidden);
+        }
+    }
+}
+
 fn step(cur: usize, delta: isize, len: usize) -> usize {
     if len == 0 {
         return 0;
     }
     (cur as isize + delta).clamp(0, len as isize - 1) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggle_hidden_rebuilds_tree_and_selection() {
+        let root = std::env::temp_dir().join(format!("arbolito-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".h")).unwrap();
+        std::fs::create_dir_all(root.join("a/.x")).unwrap();
+        std::fs::write(root.join(".secreto"), b"x").unwrap();
+        std::fs::write(root.join("visible"), b"x").unwrap();
+
+        let mut app = App::new(root.clone());
+        let names = |a: &App| a.tree.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        let files = |a: &App| a.files.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+
+        // Por defecto no se muestran ocultos.
+        assert!(!app.show_hidden);
+        assert_eq!(names(&app).len(), 2); // raíz + "a"
+        assert!(!app.tree[1].has_children); // "a" solo tiene `.x`, oculta
+        assert_eq!(files(&app), vec!["visible"]);
+
+        // Con ocultos: aparece `.h`, "a" ofrece expandir y se ven los archivos ocultos.
+        app.apply(Action::ToggleHidden);
+        assert_eq!(names(&app).len(), 3);
+        assert!(app.tree.iter().any(|e| e.name == "a" && e.has_children));
+        assert_eq!(files(&app), vec![".secreto", "visible"]);
+
+        // Parado en `.h`, al ocultar la selección vuelve a la raíz.
+        app.apply(Action::Down);
+        assert_eq!(app.tree[app.tree_sel].name, ".h");
+        app.apply(Action::ToggleHidden);
+        assert_eq!(app.tree_sel, 0);
+        assert_eq!(files(&app), vec!["visible"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
