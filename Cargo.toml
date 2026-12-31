@@ -1,0 +1,11 @@
+[package]
+name = "arbolito"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = "0.4.46"
+crossterm = "0.29.0"
+globset = "0.4.22"
+ratatui = "0.30.2"
