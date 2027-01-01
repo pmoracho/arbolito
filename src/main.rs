@@ -126,6 +126,8 @@ fn map_key(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('.') => Action::ToggleHidden,
         KeyCode::Char('?') => Action::ShowHelp,
         KeyCode::Char('i') => Action::ShowSummary,
+        KeyCode::Char('s') => Action::CycleSortField,
+        KeyCode::Char('o') => Action::ToggleSortDir,
         _ => return None,
     })
 }

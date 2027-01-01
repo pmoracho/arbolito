@@ -6,7 +6,7 @@ use std::{
 use globset::{Glob, GlobSet, GlobSetBuilder};
 
 use crate::{
-    fs::{self, DirStats, FileEntry, TreeEntry},
+    fs::{self, DirStats, FileEntry, SortOrder, TreeEntry},
     viewer::Viewer,
 };
 
@@ -76,6 +76,10 @@ pub enum Action {
     ViewerSearch,
     ViewerNext,
     ViewerPrev,
+    /// `s`: rota el criterio de ordenamiento de archivos.
+    CycleSortField,
+    /// `o`: invierte ascendente/descendente.
+    ToggleSortDir,
 }
 
 pub struct App {
@@ -94,6 +98,7 @@ pub struct App {
     pub show_hidden: bool,
     filter: Option<GlobSet>,
     pub should_quit: bool,
+    pub sort_order: SortOrder,
 }
 
 impl App {
@@ -119,6 +124,7 @@ impl App {
             show_hidden: false,
             filter: None,
             should_quit: false,
+            sort_order: SortOrder::default(),
         };
         app.expand();
         app.reload_files();
@@ -131,8 +137,7 @@ impl App {
 
     pub fn reload_files(&mut self) {
         let dir = self.current_dir().clone();
-        let mut files = fs::list_files(&dir, self.show_hidden);
-        // El resumen cuenta todos los archivos, aunque haya un filespec activo.
+        let mut files = fs::list_files_sorted(&dir, self.show_hidden, self.sort_order);
         self.stats = fs::dir_stats(&dir, &files, self.show_hidden);
         if let Some(set) = &self.filter {
             files.retain(|f| set.is_match(&f.name));
@@ -140,6 +145,7 @@ impl App {
         self.files = files;
         self.file_sel = 0;
     }
+
 
     pub fn apply(&mut self, action: Action) {
         match action {
@@ -206,6 +212,14 @@ impl App {
             Action::ViewerSearch => self.with_viewer(Viewer::start_search),
             Action::ViewerNext => self.with_viewer(|v| v.next_match(1)),
             Action::ViewerPrev => self.with_viewer(|v| v.next_match(-1)),
+            Action::CycleSortField => {
+                self.sort_order.field = self.sort_order.field.next();
+                self.reload_files_preserving_selection();
+            }
+            Action::ToggleSortDir => {
+                self.sort_order.dir = self.sort_order.dir.toggle();
+                self.reload_files_preserving_selection();
+            },
         }
     }
 
@@ -354,6 +368,17 @@ impl App {
             .map(|f| f.size)
             .sum()
     }
+
+    fn reload_files_preserving_selection(&mut self) {
+        let selected_path = self.files.get(self.file_sel).map(|f| f.path.clone());
+        self.reload_files();
+        if let Some(path) = selected_path
+            && let Some(pos) = self.files.iter().position(|f| f.path == path)
+        {
+            self.file_sel = pos;
+        }
+    }
+
 }
 
 /// Agrega los hijos de `path` (y, recursivamente, los de las ramas que estaban abiertas).

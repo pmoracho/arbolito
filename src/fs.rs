@@ -7,6 +7,53 @@ use std::{
 
 use chrono::{DateTime, Local};
 use uzers::{Groups, Users, UsersCache};
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortField {
+    #[default]
+    Name,
+    Size,
+    Modified,
+    Owner,
+    Mode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortDir {
+    #[default]
+    Asc,
+    Desc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SortOrder {
+    pub field: SortField,
+    pub dir: SortDir,
+}
+
+
+impl SortField {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Name => Self::Size,
+            Self::Size => Self::Modified,
+            Self::Modified => Self::Owner,
+            Self::Owner => Self::Mode,
+            Self::Mode => Self::Name,
+        }
+    }
+}
+
+impl SortDir {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Asc => Self::Desc,
+            Self::Desc => Self::Asc,
+        }
+    }
+}
+
+
+
 
 /// Fecha de modificación en formato YYYY-MM-DD HH:MM.
 pub fn format_time(t: Option<SystemTime>) -> String {
@@ -137,8 +184,12 @@ pub fn subdirs(path: &Path, show_hidden: bool) -> Vec<TreeEntry> {
         .collect()
 }
 
-/// Archivos (no directorios) del directorio, ordenados por nombre.
-pub fn list_files(path: &Path, show_hidden: bool) -> Vec<FileEntry> {
+
+pub fn list_files_sorted(
+    path: &Path,
+    show_hidden: bool,
+    order: SortOrder,
+) -> Vec<FileEntry> {
     let users = UsersCache::new();
     let mut files: Vec<FileEntry> = match fs::read_dir(path) {
         Ok(rd) => rd
@@ -173,9 +224,44 @@ pub fn list_files(path: &Path, show_hidden: bool) -> Vec<FileEntry> {
             .collect(),
         Err(_) => Vec::new(),
     };
-    files.sort_by_key(|f| f.name.to_lowercase());
+
+    sort_entries(&mut files, order);
     files
 }
+
+fn sort_entries(files: &mut [FileEntry], order: SortOrder) {
+    files.sort_by(|a, b| {
+        let ord = match order.field {
+            SortField::Name => a
+                .name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.name.cmp(&b.name)),
+            SortField::Size => a.size.cmp(&b.size),
+            // `None` al final para no mezclar errores de metadata con fechas válidas
+            SortField::Modified => match (&a.modified, &b.modified) {
+                (Some(ta), Some(tb)) => ta.cmp(tb),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            },
+            SortField::Owner => a
+                .owner
+                .to_lowercase()
+                .cmp(&b.owner.to_lowercase()),
+            SortField::Mode => a.mode.cmp(&b.mode),
+        };
+
+        let ord = match order.dir {
+            SortDir::Asc => ord,
+            SortDir::Desc => ord.reverse(),
+        };
+
+        // Desempate estable por nombre case-insensitive
+        ord.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+}
+
 
 /// Permisos estilo `ls -l`: `rwxr-xr-x` (con s/S/t/T para setuid, setgid y sticky).
 pub fn mode_string(mode: u32) -> String {
@@ -230,8 +316,8 @@ mod tests {
         fs::write(dir.join("v"), b"x").unwrap();
 
         let names = |v: Vec<FileEntry>| v.into_iter().map(|f| f.name).collect::<Vec<_>>();
-        assert_eq!(names(list_files(&dir, false)), vec!["v"]);
-        assert_eq!(names(list_files(&dir, true)), vec![".h", "v"]);
+        assert_eq!(names(list_files_sorted(&dir, false, SortOrder::default())), vec!["v"]);
+        assert_eq!(names(list_files_sorted(&dir, true, SortOrder::default())), vec![".h", "v"]);
 
         let dirs = |h| subdirs(&dir, h).into_iter().map(|d| d.name).collect::<Vec<_>>();
         assert_eq!(dirs(false), vec!["vd"]);
