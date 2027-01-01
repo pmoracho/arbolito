@@ -11,11 +11,28 @@ pub const MAX_LOAD: u64 = 8 * 1024 * 1024;
 const SNIFF: usize = 8192;
 /// Bytes por fila en la vista hexadecimal.
 pub const HEX_COLS: usize = 16;
+/// Máximo de coincidencias que se guardan.
+const MAX_MATCHES: usize = 100_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ViewKind {
     Text,
     Hex,
+}
+
+/// Resultado de una búsqueda. Las coincidencias no se solapan y están ordenadas.
+pub struct Search {
+    pub query: String,
+    /// Vista en la que se buscó.
+    pub kind: ViewKind,
+    /// Texto: (línea, columna en caracteres). Hex: (offset en bytes, 0).
+    pub matches: Vec<(usize, usize)>,
+    /// Índice de la coincidencia actual.
+    pub cur: usize,
+    /// Largo de cada coincidencia (caracteres o bytes).
+    pub len: usize,
+    /// Se llegó al máximo de coincidencias guardadas.
+    pub capped: bool,
 }
 
 pub struct Viewer {
@@ -31,6 +48,11 @@ pub struct Viewer {
     pub mode: Option<u32>,
     pub owner: String,
     pub modified: Option<SystemTime>,
+    /// Texto que se está escribiendo en el prompt de búsqueda (`/`).
+    pub input: Option<String>,
+    search: Option<Search>,
+    /// Mensaje de la última búsqueda fallida.
+    pub search_msg: Option<String>,
     data: Vec<u8>,
     lines: Vec<String>,
     max_width: usize,
@@ -39,6 +61,8 @@ pub struct Viewer {
     pub hscroll: usize,
     /// Alto de la ventana en la última pantalla dibujada.
     pub height: Cell<usize>,
+    /// Ancho útil del texto en la última pantalla dibujada.
+    pub width: Cell<usize>,
 }
 
 impl Viewer {
@@ -92,12 +116,16 @@ impl Viewer {
             mode: None,
             owner: String::new(),
             modified: None,
+            input: None,
+            search: None,
+            search_msg: None,
             data,
             lines: Vec::new(),
             max_width: 0,
             scroll: 0,
             hscroll: 0,
             height: Cell::new(20),
+            width: Cell::new(80),
         };
         if detected == ViewKind::Text {
             v.build_lines();
@@ -124,6 +152,9 @@ impl Viewer {
         }
         self.scroll = 0;
         self.hscroll = 0;
+        self.search = None;
+        self.input = None;
+        self.search_msg = None;
     }
 
     pub fn lines(&self) -> &[String] {
@@ -186,6 +217,158 @@ impl Viewer {
         self.scroll = self.max_scroll();
     }
 
+    /// `g`: alterna entre el inicio y el final del archivo.
+    pub fn toggle_edge(&mut self) {
+        if self.scroll == 0 {
+            self.bottom();
+        } else {
+            self.top();
+        }
+    }
+
+    // ---- Búsqueda ----
+
+    pub fn search(&self) -> Option<&Search> {
+        self.search.as_ref()
+    }
+
+    pub fn start_search(&mut self) {
+        self.input = Some(String::new());
+        self.search_msg = None;
+    }
+
+    pub fn input_char(&mut self, c: char) {
+        if let Some(buf) = self.input.as_mut() {
+            buf.push(c);
+        }
+    }
+
+    pub fn input_backspace(&mut self) {
+        if let Some(buf) = self.input.as_mut() {
+            buf.pop();
+        }
+    }
+
+    pub fn cancel_input(&mut self) {
+        self.input = None;
+    }
+
+    /// Ejecuta la búsqueda con lo escrito. Texto en la vista de texto; bytes en la hex
+    /// (hex como `de ad be ef`, o `"texto"` entre comillas). Vacío limpia la búsqueda.
+    pub fn submit_search(&mut self) {
+        let Some(q) = self.input.take() else { return };
+        self.search_msg = None;
+        if q.trim().is_empty() {
+            self.search = None;
+            return;
+        }
+        let (len, matches, capped) = match self.kind {
+            ViewKind::Text => {
+                let (m, c) = find_text(&self.lines, &q);
+                (q.chars().count(), m, c)
+            }
+            ViewKind::Hex => match parse_bytes_query(&q) {
+                Some(needle) => {
+                    let (offs, c) = find_bytes(&self.data, &needle);
+                    (needle.len(), offs.into_iter().map(|o| (o, 0)).collect(), c)
+                }
+                None => {
+                    self.search = None;
+                    self.search_msg =
+                        Some(format!("Bytes inválidos: '{q}' (usá hex: de ad be ef, o \"texto\")"));
+                    return;
+                }
+            },
+        };
+        if matches.is_empty() {
+            self.search = None;
+            self.search_msg = Some(format!("Sin coincidencias para '{q}'"));
+            return;
+        }
+        // Primera coincidencia a partir de la fila superior visible (o la primera del archivo).
+        let top = self.window().0;
+        let cur = matches
+            .iter()
+            .position(|&(a, _)| match self.kind {
+                ViewKind::Text => a >= top,
+                ViewKind::Hex => a / HEX_COLS >= top,
+            })
+            .unwrap_or(0);
+        self.search = Some(Search {
+            query: q,
+            kind: self.kind,
+            matches,
+            cur,
+            len,
+            capped,
+        });
+        self.reveal_current();
+    }
+
+    /// `n` / `N`: siguiente o anterior coincidencia (circular).
+    pub fn next_match(&mut self, dir: isize) {
+        if let Some(s) = self.search.as_mut() {
+            let n = s.matches.len();
+            s.cur = if dir >= 0 { (s.cur + 1) % n } else { (s.cur + n - 1) % n };
+            self.reveal_current();
+        }
+    }
+
+    /// Lleva la coincidencia actual a la pantalla.
+    fn reveal_current(&mut self) {
+        let Some(s) = self.search.as_ref() else { return };
+        let (a, b) = s.matches[s.cur];
+        let (row, col, len) = match s.kind {
+            ViewKind::Text => (a, b, s.len),
+            ViewKind::Hex => (a / HEX_COLS, 0, 0),
+        };
+        let (top, end) = self.window();
+        if row < top || row >= end {
+            let h = self.height.get().max(1);
+            self.scroll = row.saturating_sub(h / 3).min(self.max_scroll());
+        }
+        if s.kind == ViewKind::Text {
+            let w = self.width.get().max(1);
+            if col < self.hscroll || col + len > self.hscroll + w {
+                self.hscroll = col.saturating_sub(w / 4);
+            }
+        }
+    }
+
+    /// Coincidencias de una línea de texto: (columna, largo, es la actual).
+    pub fn line_matches(&self, line: usize) -> Vec<(usize, usize, bool)> {
+        let Some(s) = self.search.as_ref().filter(|s| s.kind == ViewKind::Text) else {
+            return Vec::new();
+        };
+        let start = s.matches.partition_point(|&(l, _)| l < line);
+        s.matches[start..]
+            .iter()
+            .enumerate()
+            .take_while(|(_, m)| m.0 == line)
+            .map(|(i, m)| (m.1, s.len, start + i == s.cur))
+            .collect()
+    }
+
+    /// Coincidencias hex que tocan los bytes `[from, to)`: (offset, largo, es la actual).
+    pub fn byte_matches(&self, from: usize, to: usize) -> Vec<(usize, usize, bool)> {
+        let Some(s) = self.search.as_ref().filter(|s| s.kind == ViewKind::Hex) else {
+            return Vec::new();
+        };
+        let first = s.matches.partition_point(|&(o, _)| o + s.len <= from);
+        s.matches[first..]
+            .iter()
+            .enumerate()
+            .take_while(|(_, m)| m.0 < to)
+            .map(|(i, m)| (m.0, s.len, first + i == s.cur))
+            .collect()
+    }
+
+    /// Bytes de una fila hexadecimal.
+    pub fn row_bytes(&self, row: usize) -> &[u8] {
+        let start = (row * HEX_COLS).min(self.data.len());
+        &self.data[start..(start + HEX_COLS).min(self.data.len())]
+    }
+
     pub fn hscroll_by(&mut self, delta: isize) {
         if self.kind == ViewKind::Text {
             let max = self.max_width.saturating_sub(1) as isize;
@@ -215,6 +398,83 @@ impl Viewer {
             .collect();
         (format!("{start:08x}"), hex, format!("|{ascii}|"))
     }
+}
+
+/// Busca `query` en las líneas (sin distinguir mayúsculas, salvo que la consulta tenga alguna).
+/// Devuelve (línea, columna) de cada coincidencia, sin solaparse.
+fn find_text(lines: &[String], query: &str) -> (Vec<(usize, usize)>, bool) {
+    let case_sensitive = query.chars().any(|c| c.is_uppercase());
+    let fold = |c: char| {
+        if case_sensitive {
+            c
+        } else {
+            c.to_lowercase().next().unwrap_or(c)
+        }
+    };
+    let q: Vec<char> = query.chars().map(fold).collect();
+    let mut out = Vec::new();
+    for (li, line) in lines.iter().enumerate() {
+        let cs: Vec<char> = line.chars().map(fold).collect();
+        let mut i = 0;
+        while i + q.len() <= cs.len() {
+            if cs[i..i + q.len()] == q[..] {
+                out.push((li, i));
+                if out.len() >= MAX_MATCHES {
+                    return (out, true);
+                }
+                i += q.len();
+            } else {
+                i += 1;
+            }
+        }
+    }
+    (out, false)
+}
+
+/// Busca `needle` en `data`; devuelve los offsets, sin solaparse.
+fn find_bytes(data: &[u8], needle: &[u8]) -> (Vec<usize>, bool) {
+    let n = needle.len();
+    let mut out = Vec::new();
+    if n == 0 {
+        return (out, false);
+    }
+    let mut i = 0;
+    while i + n <= data.len() {
+        if data[i] == needle[0] && &data[i..i + n] == needle {
+            out.push(i);
+            if out.len() >= MAX_MATCHES {
+                return (out, true);
+            }
+            i += n;
+        } else {
+            i += 1;
+        }
+    }
+    (out, false)
+}
+
+/// Interpreta la consulta de la vista hex: `"texto"` (bytes UTF-8) o bytes en hexadecimal
+/// (`de ad be ef`, `0xDEADBEEF`, `deadbeef`).
+fn parse_bytes_query(q: &str) -> Option<Vec<u8>> {
+    let q = q.trim();
+    if let Some(rest) = q.strip_prefix('"') {
+        let text = rest.strip_suffix('"').unwrap_or(rest);
+        return (!text.is_empty()).then(|| text.as_bytes().to_vec());
+    }
+    let digits: String = q
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .map(|t| t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t))
+        .collect();
+    if digits.is_empty()
+        || !digits.len().is_multiple_of(2)
+        || !digits.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    (0..digits.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&digits[i..i + 2], 16).ok())
+        .collect()
 }
 
 /// Decide si una muestra es texto o binario: un NUL, o muchos bytes inválidos/de control, es binario.
@@ -284,5 +544,76 @@ mod tests {
         v.toggle();
         assert_eq!(v.kind, ViewKind::Text);
         assert_eq!(v.lines().len(), 1);
+    }
+
+    fn search(v: &mut Viewer, q: &str) {
+        v.start_search();
+        for c in q.chars() {
+            v.input_char(c);
+        }
+        v.submit_search();
+    }
+
+    #[test]
+    fn g_toggles_top_and_bottom() {
+        let text: String = (0..100).map(|i| format!("l{i}\n")).collect();
+        let mut v = Viewer::from_bytes("t".into(), text.len() as u64, text.into_bytes(), false);
+        v.height.set(10);
+        assert_eq!(v.scroll, 0);
+        v.toggle_edge();
+        assert_eq!(v.scroll, 90);
+        v.toggle_edge();
+        assert_eq!(v.scroll, 0);
+        v.scroll_by(5);
+        v.toggle_edge();
+        assert_eq!(v.scroll, 0, "desde el medio, g va al inicio");
+    }
+
+    #[test]
+    fn text_search_smart_case_and_navigation() {
+        let data = b"foo\nbar Foo foo\nBAZ\n".to_vec();
+        let mut v = Viewer::from_bytes("t".into(), data.len() as u64, data, false);
+        search(&mut v, "foo"); // minúsculas: sin distinguir mayúsculas
+        let s = v.search().unwrap();
+        assert_eq!(s.matches, vec![(0, 0), (1, 4), (1, 8)]);
+        v.next_match(1);
+        assert_eq!(v.search().unwrap().cur, 1);
+        v.next_match(-1);
+        v.next_match(-1);
+        assert_eq!(v.search().unwrap().cur, 2, "circular hacia atrás");
+        search(&mut v, "Foo"); // con mayúscula: distingue
+        assert_eq!(v.search().unwrap().matches, vec![(1, 4)]);
+        search(&mut v, "nada");
+        assert!(v.search().is_none() && v.search_msg.is_some());
+        search(&mut v, "");
+        assert!(v.search().is_none());
+    }
+
+    #[test]
+    fn byte_search_hex_and_quoted() {
+        let data = vec![0, 0xde, 0xad, 0xbe, 0xef, 0, b'h', b'i', 0xde, 0xad];
+        let mut v = Viewer::from_bytes("b".into(), data.len() as u64, data, false);
+        assert_eq!(v.kind, ViewKind::Hex);
+        search(&mut v, "de ad");
+        assert_eq!(v.search().unwrap().matches, vec![(1, 0), (8, 0)]);
+        assert_eq!(v.byte_matches(0, 16).len(), 2);
+        search(&mut v, "0xDEADBEEF");
+        assert_eq!(v.search().unwrap().matches, vec![(1, 0)]);
+        search(&mut v, "\"hi\"");
+        assert_eq!(v.search().unwrap().matches, vec![(6, 0)]);
+        search(&mut v, "xyz");
+        assert!(v.search().is_none());
+        assert!(v.search_msg.as_deref().unwrap().contains("inválidos"));
+        search(&mut v, "abc"); // impar
+        assert!(v.search().is_none());
+    }
+
+    #[test]
+    fn toggling_view_clears_search() {
+        let mut v = Viewer::from_bytes("t".into(), 7, b"hola ho".to_vec(), false);
+        search(&mut v, "ho");
+        assert!(v.search().is_some());
+        v.toggle();
+        assert!(v.search().is_none());
     }
 }

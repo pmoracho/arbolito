@@ -40,6 +40,8 @@ pub enum Action {
     Down,
     Left,
     Right,
+    /// `Enter`: expande la rama si está colapsada y la colapsa si está expandida.
+    ToggleBranch,
     /// `+`: expande la rama actual.
     Expand,
     /// `-`: colapsa la rama actual.
@@ -68,6 +70,12 @@ pub enum Action {
     ViewerBottom,
     ViewerLeft,
     ViewerRight,
+    /// `g`: alterna entre el inicio y el final.
+    ViewerEdge,
+    /// `/`: abre el prompt de búsqueda.
+    ViewerSearch,
+    ViewerNext,
+    ViewerPrev,
 }
 
 pub struct App {
@@ -156,6 +164,15 @@ impl App {
                     self.reload_files();
                 }
             }
+            Action::ToggleBranch => {
+                if self.focus == Focus::Tree && self.tree[self.tree_sel].has_children {
+                    if self.tree[self.tree_sel].expanded {
+                        self.collapse();
+                    } else {
+                        self.expand();
+                    }
+                }
+            }
             Action::Expand => self.expand(),
             Action::Collapse => {
                 self.collapse();
@@ -185,6 +202,10 @@ impl App {
             Action::ViewerBottom => self.with_viewer(Viewer::bottom),
             Action::ViewerLeft => self.with_viewer(|v| v.hscroll_by(-8)),
             Action::ViewerRight => self.with_viewer(|v| v.hscroll_by(8)),
+            Action::ViewerEdge => self.with_viewer(Viewer::toggle_edge),
+            Action::ViewerSearch => self.with_viewer(Viewer::start_search),
+            Action::ViewerNext => self.with_viewer(|v| v.next_match(1)),
+            Action::ViewerPrev => self.with_viewer(|v| v.next_match(-1)),
         }
     }
 
@@ -396,6 +417,37 @@ mod tests {
         app.apply(Action::ToggleHidden);
         assert_eq!(app.tree_sel, 0);
         assert_eq!(files(&app), vec!["visible"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn toggle_branch_expands_and_collapses() {
+        let root = std::env::temp_dir().join(format!("arbolito-enter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a/a1")).unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+
+        let mut app = App::new(root.clone()); // raíz expandida: raíz, a, b
+        assert_eq!(app.tree.len(), 3);
+        app.apply(Action::Down); // a
+        app.apply(Action::ToggleBranch);
+        assert_eq!(app.tree.len(), 4, "Enter expande");
+        assert!(app.tree[1].expanded);
+        app.apply(Action::ToggleBranch);
+        assert_eq!(app.tree.len(), 3, "Enter colapsa");
+        assert!(!app.tree[1].expanded);
+
+        // Sin subcarpetas no hace nada.
+        app.apply(Action::Down); // b
+        app.apply(Action::ToggleBranch);
+        assert_eq!(app.tree.len(), 3);
+
+        // En el panel de archivos no actúa sobre el árbol.
+        app.apply(Action::Up);
+        app.apply(Action::SwitchFocus);
+        app.apply(Action::ToggleBranch);
+        assert_eq!(app.tree.len(), 3);
 
         let _ = std::fs::remove_dir_all(&root);
     }

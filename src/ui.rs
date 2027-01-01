@@ -10,8 +10,8 @@ use ratatui::{
 
 use crate::{
     app::{App, BottomPanel, Focus, Mode},
-    fs::{TreeEntry, format_time, human_size, icon_for, mode_string},
-    viewer::{ViewKind, Viewer},
+    fs::{FileEntry, TreeEntry, format_time, human_size, icon_for, mode_string},
+    viewer::{HEX_COLS, ViewKind, Viewer},
 };
 
 /// Paleta pastel.
@@ -20,6 +20,9 @@ const ON_ACCENT: Color = Color::Rgb(30, 30, 46); // texto sobre ACCENT
 const WARM: Color = Color::Rgb(249, 226, 175); // amarillo pastel: etiquetados y `[+]`
 const INACTIVE_BG: Color = Color::Rgb(69, 71, 90); // barra sin foco
 const INACTIVE_FG: Color = Color::Rgb(205, 214, 244);
+const EXEC_GREEN: Color = Color::Rgb(166, 227, 161); // verde pastel: ejecutables
+const HIDDEN_GRAY: Color = Color::Rgb(108, 112, 134); // gris oscuro: archivos ocultos
+const CURRENT_MATCH: Color = Color::Rgb(245, 194, 231); // rosa pastel: coincidencia actual
 
 /// Marcadores del árbol (estado de la rama, ancho 3).
 const MARK_COLLAPSED: &str = "[+]";
@@ -40,21 +43,46 @@ pub fn draw(f: &mut Frame, app: &App) {
     } else {
         app.filter_text.clone()
     };
+
+
     let status_line = Line::from(vec![
         Span::styled(
-            format!(
-                " Etiquetados: {} ({}) ",
-                app.tagged.len(),
-                human_size(app.tagged_size())
-            ),
-            Style::default().fg(ON_ACCENT).bg(ACCENT),
+            format!(" Etiquetados: "),
+            Style::default().fg(HIDDEN_GRAY),
         ),
-        Span::raw(format!(
-            " Filespec: {filter}  Archivos: {}  Ocultos: {}",
-            app.files.len(),
-            if app.show_hidden { "sí" } else { "no" }
-        )),
+        Span::styled(
+            format!("{} ({})",
+                app.tagged.len(), human_size(app.tagged_size())
+            ),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" Filespec: "),
+            Style::default().fg(HIDDEN_GRAY),
+        ),
+        Span::styled(
+            format!("{}",filter),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" Archivos: "),
+            Style::default().fg(HIDDEN_GRAY),
+        ),
+        Span::styled(
+            format!("{}",app.files.len()),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" Ocultos: "),
+            Style::default().fg(HIDDEN_GRAY),
+        ),
+        Span::styled(
+            format!("{}",if app.show_hidden { "sí" } else { "no" }),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
     ]);
+
+
     let dim = Style::default().fg(Color::DarkGray);
 
     let (title, lines): (&str, Vec<Line>) = if let Some(v) = &app.viewer {
@@ -72,7 +100,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                 " Ayuda  (i: resumen) ",
                 vec![
                     Line::styled(
-                        " Tab panel  ←→ expandir / ir al padre  +/- rama  . ocultos  V visor",
+                        " Tab panel  ←→ expandir / ir al padre  +/-/Enter rama  . ocultos  V visor",
                         dim,
                     ),
                     Line::styled(
@@ -138,11 +166,7 @@ fn draw_browser(f: &mut Frame, app: &App, main: Rect) {
         .map(|e| {
             let tagged = app.tagged.contains(&e.path);
             let mark = if tagged { "*" } else { " " };
-            let style = if tagged {
-                Style::default().fg(WARM)
-            } else {
-                Style::default()
-            };
+            let style = file_style(e, tagged);
             let mut cells = vec![Cell::from(format!("{mark}{} {}", icon_for(&e.name), e.name))];
             if show_mode {
                 cells.push(Cell::from(mode_string(e.mode)));
@@ -182,6 +206,107 @@ fn draw_browser(f: &mut Frame, app: &App, main: Rect) {
     f.render_stateful_widget(files, files_area, &mut files_state);
 }
 
+/// Color del texto de un archivo: etiquetado (amarillo) > oculto (gris oscuro) > ejecutable (verde).
+fn file_style(e: &FileEntry, tagged: bool) -> Style {
+    if tagged {
+        Style::default().fg(WARM)
+    } else if e.name.starts_with('.') {
+        Style::default().fg(HIDDEN_GRAY)
+    } else if e.mode & 0o111 != 0 {
+        Style::default().fg(EXEC_GREEN)
+    } else {
+        Style::default()
+    }
+}
+
+/// Estilo de una coincidencia: `None` = sin coincidencia, `Some(true)` = la actual.
+fn match_style(cur: Option<bool>) -> Style {
+    match cur {
+        None => Style::default(),
+        Some(false) => Style::default().fg(ON_ACCENT).bg(WARM),
+        Some(true) => Style::default()
+            .fg(ON_ACCENT)
+            .bg(CURRENT_MATCH)
+            .add_modifier(Modifier::BOLD),
+    }
+}
+
+/// Texto visible de una línea con las coincidencias resaltadas.
+/// `ranges`: (columna, largo, es la actual), en caracteres.
+fn styled_text(
+    text: &str,
+    hscroll: usize,
+    width: usize,
+    ranges: &[(usize, usize, bool)],
+) -> Vec<Span<'static>> {
+    if ranges.is_empty() {
+        return vec![Span::raw(text.chars().skip(hscroll).take(width).collect::<String>())];
+    }
+    let state = |abs: usize| {
+        ranges
+            .iter()
+            .find(|&&(c, l, _)| abs >= c && abs < c + l)
+            .map(|&(_, _, cur)| cur)
+    };
+    let mut spans = Vec::new();
+    let (mut run, mut run_state) = (String::new(), None);
+    for (i, ch) in text.chars().skip(hscroll).take(width).enumerate() {
+        let st = state(hscroll + i);
+        if st != run_state && !run.is_empty() {
+            spans.push(Span::styled(std::mem::take(&mut run), match_style(run_state)));
+        }
+        run_state = st;
+        run.push(ch);
+    }
+    if !run.is_empty() {
+        spans.push(Span::styled(run, match_style(run_state)));
+    }
+    spans
+}
+
+/// Fila hexadecimal; resalta los bytes que coinciden con la búsqueda (en hex y en ASCII).
+fn hex_line(v: &Viewer, row: usize, dim: Style) -> Line<'static> {
+    let warm = Style::default().fg(WARM);
+    let start = row * HEX_COLS;
+    let ranges = v.byte_matches(start, start + HEX_COLS);
+    let (off, hex, ascii) = v.hex_row(row);
+    if ranges.is_empty() {
+        return Line::from(vec![
+            Span::styled(format!(" {off}  "), dim),
+            Span::raw(hex),
+            Span::styled(format!(" {ascii}"), warm),
+        ]);
+    }
+    let state = |i: usize| {
+        ranges
+            .iter()
+            .find(|&&(o, l, _)| start + i >= o && start + i < o + l)
+            .map(|&(_, _, cur)| cur)
+    };
+    let bytes = v.row_bytes(row);
+    let mut spans = vec![Span::styled(format!(" {off}  "), dim)];
+    for i in 0..HEX_COLS {
+        if i == HEX_COLS / 2 {
+            spans.push(Span::raw(" "));
+        }
+        match bytes.get(i) {
+            Some(b) => {
+                spans.push(Span::styled(format!("{b:02x}"), match_style(state(i))));
+                spans.push(Span::raw(" "));
+            }
+            None => spans.push(Span::raw("   ")),
+        }
+    }
+    spans.push(Span::styled(" |", warm));
+    for (i, &b) in bytes.iter().enumerate() {
+        let ch = if (0x20..0x7f).contains(&b) { b as char } else { '.' };
+        let st = if state(i).is_some() { match_style(state(i)) } else { warm };
+        spans.push(Span::styled(ch.to_string(), st));
+    }
+    spans.push(Span::styled("|", warm));
+    Line::from(spans)
+}
+
 /// Información del archivo abierto y atajos del visor (panel inferior).
 fn viewer_panel_lines(v: &Viewer) -> Vec<Line<'static>> {
     let dim = Style::default().fg(Color::DarkGray);
@@ -195,9 +320,34 @@ fn viewer_panel_lines(v: &Viewer) -> Vec<Line<'static>> {
     if v.truncated {
         info.push_str(&format!("  (cargado: {})", human_size(v.loaded_len() as u64)));
     }
-    let second = match &v.error {
-        Some(e) => Line::styled(format!(" {e}"), Style::default().fg(WARM)),
-        None => Line::raw(format!(" Posición: {}", v.position())),
+    let second = if let Some(buf) = &v.input {
+        let what = match v.kind {
+            ViewKind::Text => "texto".to_string(),
+            ViewKind::Hex => "bytes (hex: de ad be ef · \"texto\")".to_string(),
+        };
+        Line::styled(
+            format!(" Buscar {what}: {buf}_   Enter busca · Esc cancela · vacío limpia"),
+            Style::default().fg(ACCENT),
+        )
+    } else if let Some(e) = &v.error {
+        Line::styled(format!(" {e}"), Style::default().fg(WARM))
+    } else {
+        let mut spans = vec![Span::raw(format!(" Posición: {}", v.position()))];
+        if let Some(sr) = v.search() {
+            spans.push(Span::styled(
+                format!(
+                    "   Búsqueda '{}': {}/{}{}",
+                    trunc(&sr.query, 24),
+                    sr.cur + 1,
+                    sr.matches.len(),
+                    if sr.capped { "+" } else { "" }
+                ),
+                Style::default().fg(WARM),
+            ));
+        } else if let Some(m) = &v.search_msg {
+            spans.push(Span::styled(format!("   {m}"), Style::default().fg(WARM)));
+        }
+        Line::from(spans)
     };
     vec![
         Line::from(vec![
@@ -209,7 +359,7 @@ fn viewer_panel_lines(v: &Viewer) -> Vec<Line<'static>> {
         ]),
         second,
         Line::styled(
-            " Esc/q cerrar  ↑↓ línea  PgUp/PgDn página  g/G inicio/fin  Tab texto⇄hex  ←→ lateral",
+            " Esc cerrar  ↑↓ PgUp/PgDn  g inicio⇄fin  / buscar  n/N sig/ant  Tab texto⇄hex  ←→",
             dim,
         ),
     ]
@@ -242,14 +392,57 @@ fn summary_lines(app: &App) -> Vec<Line<'static>> {
         .as_ref()
         .map(|(n, t)| format!("{} ({})", trunc(n, 28), format_time(Some(*t))))
         .unwrap_or_else(|| "-".into());
-    vec![
-        Line::raw(format!(
-            " Archivos: {files}   Subdirectorios: {}   Tamaño total: {}",
-            st.dirs,
-            human_size(st.bytes)
-        )),
-        Line::raw(format!(" Más grande: {largest}   Más reciente: {newest}")),
-    ]
+    let size_str = human_size(st.bytes);
+
+    let summary_line = Line::from(vec![
+        Span::styled(
+            format!(" Archivos: "),
+            Style::default().fg(HIDDEN_GRAY),
+        ),
+        Span::styled(
+            format!("{files:<6}"),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" Subdirectorios: "),
+            Style::default().fg(HIDDEN_GRAY),
+        ),
+        Span::styled(
+            format!("{:<6}", st.dirs),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("   Tamaño total: "),
+            Style::default().fg(HIDDEN_GRAY),
+        ),
+        Span::styled(
+            format!("{size_str:<9}"),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+    ]);
+
+    let summary_files_line = Line::from(vec![
+        Span::styled(
+            format!(" Más grande: "),
+            Style::default().fg(HIDDEN_GRAY),
+        ),
+        Span::styled(
+            format!("{largest:<20}"),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!( " Más reciente: "),
+            Style::default().fg(HIDDEN_GRAY),
+        ),
+        Span::styled(
+            format!("{newest:<20}"),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )
+    ]);
+
+    vec![summary_line, summary_files_line]
+
+
 }
 
 fn trunc(s: &str, max: usize) -> String {
@@ -371,28 +564,20 @@ fn draw_viewer(f: &mut Frame, v: &Viewer, area: Rect) {
             ViewKind::Text => {
                 let digits = total.to_string().len();
                 let content_w = (area.width as usize).saturating_sub(2 + digits + 3);
+                v.width.set(content_w);
                 v.lines()[scroll..end]
                     .iter()
                     .enumerate()
                     .map(|(i, l)| {
-                        let text: String = l.chars().skip(v.hscroll).take(content_w).collect();
-                        Line::from(vec![
-                            Span::styled(format!("{:>digits$} │ ", scroll + i + 1), dim),
-                            Span::raw(text),
-                        ])
+                        let line_no = scroll + i;
+                        let mut spans =
+                            vec![Span::styled(format!("{:>digits$} │ ", line_no + 1), dim)];
+                        spans.extend(styled_text(l, v.hscroll, content_w, &v.line_matches(line_no)));
+                        Line::from(spans)
                     })
                     .collect()
             }
-            ViewKind::Hex => (scroll..end)
-                .map(|row| {
-                    let (off, hex, ascii) = v.hex_row(row);
-                    Line::from(vec![
-                        Span::styled(format!(" {off}  "), dim),
-                        Span::raw(hex),
-                        Span::styled(format!(" {ascii}"), Style::default().fg(WARM)),
-                    ])
-                })
-                .collect(),
+            ViewKind::Hex => (scroll..end).map(|row| hex_line(v, row, dim)).collect(),
         }
     };
 
@@ -445,7 +630,7 @@ mod tests {
         assert!(out.contains("arbolito"));
         // el visor reemplaza a los paneles de carpetas/archivos y ajusta el panel inferior
         assert!(!out.contains("Etiquetados"));
-        assert!(out.contains("Esc/q cerrar"));
+        assert!(out.contains("Esc cerrar"));
         assert!(out.contains("Tamaño:"));
 
         app.apply(crate::app::Action::ViewerToggle);
@@ -453,9 +638,42 @@ mod tests {
         assert!(out.contains("00000000"));
         assert!(out.contains("Hex (forzado)"));
 
+        {
+            // búsqueda de texto: aparece en el panel
+            app.apply(crate::app::Action::ViewerToggle);
+            app.apply(crate::app::Action::ViewerSearch);
+            let v = app.viewer.as_mut().unwrap();
+            for c in "arbolito".chars() {
+                v.input_char(c);
+            }
+            assert!(render(&app, 100, 20).contains("Buscar texto: arbolito_"));
+            app.viewer.as_mut().unwrap().submit_search();
+            let out = render(&app, 100, 20);
+            assert!(out.contains("Búsqueda 'arbolito': 1/"));
+        }
+
         app.viewer = Some(Viewer::from_bytes("bin".into(), 6, vec![0, 1, 2, 0x7f, b'A', 0], false));
         let out = render(&app, 100, 20);
         assert!(out.contains("Binario"));
         assert!(out.contains("|....A.|"));
+    }
+
+    #[test]
+    fn file_colors() {
+        let entry = |name: &str, mode: u32| FileEntry {
+            path: name.into(),
+            name: name.into(),
+            size: 0,
+            modified: None,
+            mode,
+            owner: String::new(),
+        };
+        let fg = |e: &FileEntry, t| file_style(e, t).fg;
+        assert_eq!(fg(&entry("run.sh", 0o755), false), Some(EXEC_GREEN));
+        assert_eq!(fg(&entry("notas.txt", 0o644), false), None);
+        assert_eq!(fg(&entry(".env", 0o644), false), Some(HIDDEN_GRAY));
+        // oculto y ejecutable: gana el gris; etiquetado gana sobre todo
+        assert_eq!(fg(&entry(".xinitrc", 0o755), false), Some(HIDDEN_GRAY));
+        assert_eq!(fg(&entry("run.sh", 0o755), true), Some(WARM));
     }
 }

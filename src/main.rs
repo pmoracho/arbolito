@@ -54,7 +54,22 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
 
 fn handle_key(app: &mut App, key: KeyEvent) {
     // Con el visor abierto, las teclas son del visor.
-    if app.viewer.is_some() {
+    if let Some(v) = app.viewer.as_mut() {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            app.apply(Action::Quit);
+            return;
+        }
+        // Escribiendo en el prompt de búsqueda.
+        if v.input.is_some() {
+            match key.code {
+                KeyCode::Enter => v.submit_search(),
+                KeyCode::Esc => v.cancel_input(),
+                KeyCode::Backspace => v.input_backspace(),
+                KeyCode::Char(c) => v.input_char(c),
+                _ => {}
+            }
+            return;
+        }
         if let Some(action) = map_viewer_key(key) {
             app.apply(action);
         }
@@ -97,7 +112,8 @@ fn map_key(key: KeyEvent) -> Option<Action> {
         KeyCode::Up | KeyCode::Char('k') => Action::Up,
         KeyCode::Down | KeyCode::Char('j') => Action::Down,
         KeyCode::Left | KeyCode::Char('h') => Action::Left,
-        KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter => Action::Right,
+        KeyCode::Right | KeyCode::Char('l') => Action::Right,
+        KeyCode::Enter => Action::ToggleBranch,
         KeyCode::Char('+') => Action::Expand,
         KeyCode::Char('-') => Action::Collapse,
         KeyCode::Tab => Action::SwitchFocus,
@@ -127,8 +143,12 @@ fn map_viewer_key(key: KeyEvent) -> Option<Action> {
         KeyCode::Down | KeyCode::Char('j') => Action::ViewerDown,
         KeyCode::PageUp | KeyCode::Char('b') => Action::ViewerPageUp,
         KeyCode::PageDown | KeyCode::Char(' ') | KeyCode::Char('f') => Action::ViewerPageDown,
-        KeyCode::Home | KeyCode::Char('g') => Action::ViewerTop,
+        KeyCode::Char('g') => Action::ViewerEdge,
+        KeyCode::Home => Action::ViewerTop,
         KeyCode::End | KeyCode::Char('G') => Action::ViewerBottom,
+        KeyCode::Char('/') => Action::ViewerSearch,
+        KeyCode::Char('n') => Action::ViewerNext,
+        KeyCode::Char('N') => Action::ViewerPrev,
         KeyCode::Left | KeyCode::Char('h') => Action::ViewerLeft,
         KeyCode::Right | KeyCode::Char('l') => Action::ViewerRight,
         KeyCode::Tab | KeyCode::Char('x') => Action::ViewerToggle,
