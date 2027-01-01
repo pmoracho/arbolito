@@ -14,6 +14,23 @@ use crate::{
     viewer::{HEX_COLS, ViewKind, Viewer},
 };
 
+use crate::fs::{SortDir, SortField, SortOrder};
+
+fn sort_order_label(order: SortOrder) -> String {
+    let field = match order.field {
+        SortField::Name => "Nombre",
+        SortField::Size => "Tamaño",
+        SortField::Modified => "Fecha",
+        SortField::Owner => "Dueño",
+        SortField::Mode => "Permisos",
+    };
+    let dir = match order.dir {
+        SortDir::Asc => "↑",
+        SortDir::Desc => "↓",
+    };
+    format!("{field} {dir}")
+}
+
 /// Paleta pastel.
 const ACCENT: Color = Color::Rgb(166, 200, 250); // azul pastel: barra, borde con foco, chip
 const ON_ACCENT: Color = Color::Rgb(30, 30, 46); // texto sobre ACCENT
@@ -78,6 +95,14 @@ pub fn draw(f: &mut Frame, app: &App) {
         ),
         Span::styled(
             format!("{}",if app.show_hidden { "sí" } else { "no" }),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            " Orden: ",
+            Style::default().fg(HIDDEN_GRAY),
+        ),
+        Span::styled(
+            sort_order_label(app.sort_order),
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ),
     ]);
